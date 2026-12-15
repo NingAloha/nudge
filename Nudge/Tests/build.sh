@@ -6,7 +6,7 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 case "$1" in
-  offline) entry=(Tests/{ReminderChecks,AgentChecks,TrashChecks}.swift) ;;
+  offline) entry=(Tests/{ReminderChecks,AgentChecks,TrashChecks,ImageScheduleChecks}.swift) ;;
   live) entry=(Tests/LiveChecks.swift) ;;
   *) echo "Unknown test target: $1" >&2; exit 2 ;;
 esac
@@ -20,9 +20,9 @@ cd "$(dirname "$0")/.."
 sources=(
   Nudge/Models/*.swift
   Nudge/Prompts/*.swift
-  Nudge/Services/{AgentTrials,ClarificationDraft,CloudSync,NotificationManager,OpenAIClient}.swift
-  Nudge/Services/{NudgeKernel,NudgeOrchestrator,OfflineReplyResolver}.swift
-  Nudge/Services/{ScheduleClear,ScheduleCommit,SimpleReminder,TurnReview}.swift
+  Nudge/Services/{AgentTrials,ClarificationDraft,CloudSync,DeadlineDraft,NotificationManager,OpenAIClient}.swift
+  Nudge/Services/{ImageScheduleDraft,NudgeKernel,NudgeOrchestrator,ScheduleImage,OfflineReplyResolver}.swift
+  Nudge/Services/{OverdueDraft,ScheduleQuery,ScheduleClear,ScheduleCommit,SimpleCapture,SimpleReminder,TurnReview}.swift
 )
 flags=(-D DEBUG)
 if [[ "$1" == offline && ${NUDGE_ICLOUD:-NO} == YES ]]; then

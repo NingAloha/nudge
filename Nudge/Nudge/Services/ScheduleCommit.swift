@@ -17,6 +17,11 @@ extension TurnReview {
     }
     if modelContext.hasChanges { try modelContext.save() }
     let dto = proposal
+    func reminderLabel(_ reminder: Date, target: Date?) -> String {
+      let time = DateResolver.formatDisplayTime(reminder)
+      guard let target, target > reminder else { return time }
+      return time + "（" + DateResolver.leadDescription(target: target, reminder: reminder) + "）"
+    }
     let assistantMessage = ChatMessage(
       role: .assistant, content: acknowledgement ?? "好，已处理。",
       source: source, deliveryState: .delivered)
@@ -61,7 +66,7 @@ extension TurnReview {
           actionKind: createdKind,
           title: newItem.content,
           timeText: (newItem.reminderDate ?? newItem.targetDate).map {
-            DateResolver.formatDisplayTime($0)
+            reminderLabel($0, target: newItem.targetDate)
           }
         ))
     }
@@ -97,7 +102,7 @@ extension TurnReview {
         capsules.append(
           .init(
             itemID: item.id, actionKind: .rescheduled, title: item.content,
-            timeText: reminder.map { DateResolver.formatDisplayTime($0) }))
+            timeText: reminder.map { reminderLabel($0, target: item.targetDate) }))
       case .deferItem:
         item.markDeferred()
         cancel.append(item)

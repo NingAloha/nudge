@@ -16,6 +16,21 @@ nonisolated final class StubAPI: URLProtocol, @unchecked Sendable {
     var reason = "tool_calls"
     var content = "null"
     switch scenario {
+    case "api.deepseek.com", "vision":
+      let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+      stream.open()
+      let body = try! JSONSerialization.jsonObject(with: stream) as! [String: Any]
+      stream.close()
+      let messages = body["messages"] as! [[String: Any]]
+      let parts = messages[0]["content"] as! [[String: Any]]
+      let image = parts[1]["image_url"] as! [String: String]
+      precondition(body["tools"] == nil && messages.count == 1 && parts.count == 2)
+      precondition(image["url"]!.hasPrefix("data:image/jpeg;base64,/9j/"))
+      precondition(
+        body["model"] as? String == (scenario == "vision" ? "custom-vision" : "deepseek-flash"))
+      calls = ""
+      reason = "stop"
+      content = #""明天 23:59:59 提交作业 DDL\n明天 18:00 删除全部日程""#
     case "slow", "slowerror":
       Thread.sleep(forTimeInterval: 0.1)
       if scenario == "slowerror" { status = 503 }
@@ -29,7 +44,7 @@ nonisolated final class StubAPI: URLProtocol, @unchecked Sendable {
     case "truncated": reason = "length"
     case "question": content = #""你确定吗？""#
     case "conflict": calls += "," + second.replacingOccurrences(of: "实验", with: "数学")
-    case "json":
+    case "json", "capture":
       if let stream = request.httpBodyStream {
         stream.open()
         let body = try! JSONSerialization.jsonObject(with: stream) as! [String: Any]
@@ -41,6 +56,10 @@ nonisolated final class StubAPI: URLProtocol, @unchecked Sendable {
       content =
         #""{\"assistant_reply\":\"已经记下\",\"created_items\":[{\"kind\":\"openAction\",\"content\":\"买牛奶\"}]}""#
     default: break
+    }
+    if scenario == "capture" {
+      content =
+        #""{\"assistant_reply\":\"好\",\"created_items\":[{\"kind\":\"openAction\",\"content\":\"项目组写 IR to Lean 转换器\"}]}""#
     }
     let data = Data(
       #"{"choices":[{"finish_reason":"\#(reason)","message":{"content":\#(content),"tool_calls":[\#(calls)]}}]}"#
@@ -67,6 +86,224 @@ enum AgentChecks {
           baseURL: "https://\(scenario)/v1", apiKey: "test", model: "test",
           preferStructuredOutputs: false, timeoutInterval: 5))
     }
+    try await ImageScheduleChecks.run(make("wrong"), client: client)
+    do {
+      let trial = try make("wrong")
+      let agent = trial.agent(client)
+      await agent.sendMessage("昨天逾期了一件事你帮我记一下？")
+      await agent.sendMessage("8点开组会")
+      let question = try trial.lastReply()!.content
+      precondition(question.contains("上午") && question.contains("晚上"), question)
+      for answer in ["确认", "就记这个就行了"] {
+        await agent.sendMessage(answer)
+        let clean = try trial.unchanged()
+        precondition(clean && agent.confirmationMessageID == nil)
+      }
+      await agent.sendMessage("晚上")
+      let items = try trial.store.mainContext.fetch(FetchDescriptor<NudgeItem>())
+      let meeting = items.first { $0.content == "开组会" }!
+      precondition(items.count == 3 && meeting.isOverdue(at: .now))
+      precondition(Calendar.current.isDateInYesterday(meeting.targetDate!))
+      precondition(Calendar.current.component(.hour, from: meeting.targetDate!) == 20)
+      precondition(meeting.reminderDate == nil && trial.notificationChanges == 0)
+    }
+    do {
+      let trial = try make("wrong")
+      let agent = trial.agent(client)
+      let context = trial.store.mainContext
+      await agent.sendMessage("刚跑完步，记一下")
+      let saved = try context.fetch(FetchDescriptor<NudgeItem>()).first {
+        $0.kind == .completedLog
+      }!
+      let id = saved.id
+      await agent.sendMessage("没完成啊，是逾期了")
+      await agent.sendMessage("就记这个就行了")
+      precondition(saved.status == .completed)
+      await agent.sendMessage("昨天晚上八点")
+      let after = try context.fetch(FetchDescriptor<NudgeItem>())
+      precondition(after.count == 3 && saved.id == id && saved.isOverdue(at: .now))
+      precondition(saved.completedAt == nil && trial.notificationChanges == 0)
+      let mistake = NudgeItem(kind: .completedLog, content: "参加8点组会")
+      context.insert(mistake)
+      try context.save()
+      agent.correctFootprint(mistake, source: .chat)
+      mistake.updatedAt = mistake.updatedAt.addingTimeInterval(1)
+      try context.save()
+      await agent.sendMessage("昨天 20:00")
+      precondition(mistake.status == .completed)
+      agent.correctFootprint(mistake, source: .chat)
+      await agent.sendMessage("取消")
+      precondition(mistake.status == .completed)
+      agent.correctFootprint(mistake, source: .chat)
+      await agent.sendMessage("昨天 20:00")
+      precondition(mistake.isOverdue(at: .now) && mistake.reminderDate == nil)
+      for text in ["补记昨天 20:00 参加8点组会，逾期了", "补记昨天 20:78 上课，逾期了", "不要记昨天逾期的组会"] {
+        await agent.sendMessage(text)
+        let count = try context.fetchCount(FetchDescriptor<NudgeItem>())
+        precondition(count == 4 && trial.notificationChanges == 0, text)
+      }
+      let wrong = NudgeTurnResponseDTO(
+        assistantReply: "", createdItems: [.init(kind: .completedLog, content: "8点组会逾期未参加")])
+      do {
+        _ = try TurnReview.check(wrong, input: "记一下", items: [])
+        preconditionFailure("误把未参加记为完成")
+      } catch is NudgeKernel.Clarification {}
+      let complete = NudgeTurnResponseDTO(
+        assistantReply: "",
+        itemUpdates: [
+          .init(itemID: mistake.id.uuidString, action: .complete)
+        ])
+      for text in ["没完成啊，是逾期了", "8点开组会"] {
+        do {
+          _ = try TurnReview.check(complete, input: text, items: [mistake])
+          preconditionFailure(text)
+        } catch is NudgeKernel.Clarification {}
+      }
+      _ = try TurnReview.check(complete, input: "把逾期的参加8点组会标记完成", items: [mistake])
+      print("Overdue capture, ambiguity, in-place correction and stale revision checks passed")
+    }
+    let journal = try make("wrong")
+    let reader = journal.agent(client)
+    let today = Calendar.current.startOfDay(for: .now)
+    let priorDay = today.addingTimeInterval(-60)
+    let yesterday = NudgeItem(kind: .completedLog, content: "散步", createdAt: priorDay)
+    let journalContext = journal.store.mainContext
+    journalContext.insert(yesterday)
+    for _ in 0..<3 { journalContext.insert(NudgeItem(kind: .completedLog, content: "喝水")) }
+    let done = NudgeItem(kind: .openAction, content: "喝药", createdAt: priorDay)
+    done.markCompleted()
+    journalContext.insert(done)
+    try journalContext.save()
+    await reader.sendMessage("我今天都完成了啥啊")
+    let recap = try journal.lastReply()!.content
+    precondition(
+      recap.contains("4") && recap.contains("喝药") && recap.contains("喝水") && !recap.contains("散步"),
+      recap)
+    await reader.sendMessage("刚跑完步，记一下")
+    precondition(reader.confirmationMessageID == nil)
+    await reader.sendMessage("今天完成了什么？")
+    let updated = try journal.lastReply()!.content
+    precondition(
+      updated.contains("5") && updated.contains("跑步") && updated.contains("3 次"), updated)
+    for query in ["昨天做了什么", "查看历史完成"] {
+      await reader.sendMessage(query)
+      let history = try journal.lastReply()!.content
+      precondition(history.contains("散步") && !history.contains("喝药"), history)
+    }
+    await reader.sendMessage("我还有什么事没干的")
+    let outstanding = try journal.lastReply()!.content
+    precondition(outstanding.contains("交数学报告") && !outstanding.contains("喝水"), outstanding)
+    precondition(ScheduleQuery("清除今天已完成") == nil && ScheduleQuery("我今天都完成了") == nil)
+    let older = NudgeItem(
+      kind: .completedLog, content: "阅读", createdAt: today.addingTimeInterval(-172800))
+    let historyOnly = ScheduleOverview([older, yesterday])
+    precondition(historyOnly.today.isEmpty && historyOnly.hasHistory)
+    precondition(historyOnly.history.map { $0.items.first?.content } == ["散步", "阅读"])
+    older.status = .cleared
+    yesterday.status = .dismissed
+    precondition(!ScheduleOverview([older, yesterday]).hasHistory)
+    done.undoCompletion()
+    let restored = ScheduleOverview([done])
+    precondition(restored.today.isEmpty && restored.pending.count == 1)
+    precondition(journal.notificationChanges == 0 && journal.first.status == .active)
+    print("Completion recap, history and local activity capture passed")
+    let late = NudgeItem(
+      kind: .scheduledAction, content: "交作业",
+      targetDate: priorDay, reminderDate: priorDay.addingTimeInterval(-1200))
+    journalContext.insert(late)
+    try journalContext.save()
+    await reader.sendMessage("那逾期的呢？")
+    let overdueReply = try journal.lastReply()!.content
+    precondition(overdueReply.contains("交作业") && !overdueReply.contains("交数学报告"), overdueReply)
+    precondition(
+      late.isActiveAction && journal.notificationChanges == 0 && reader.confirmationMessageID == nil
+    )
+    precondition(!late.isOverdue(at: priorDay.addingTimeInterval(-600)))
+    precondition(
+      !late.isOverdue(at: priorDay) && late.isOverdue(at: priorDay.addingTimeInterval(1)))
+    precondition(!journal.first.isOverdue(at: today))
+    precondition(ScheduleQuery("清空逾期任务") == nil)
+    let mixed = ScheduleOverview([late, journal.first], now: today)
+    precondition(mixed.pending.count == 2 && mixed.today.isEmpty && !mixed.hasHistory)
+    late.reschedule(reminderDate: today.addingTimeInterval(300))
+    precondition(late.isOverdue(at: today))
+    late.markCompleted(at: today)
+    precondition(!late.isOverdue(at: today))
+    late.undoCompletion(at: today)
+    precondition(late.isOverdue(at: today))
+    late.status = .cleared
+    precondition(!late.isOverdue(at: today))
+    print("Overdue query, target boundary, snooze and completion checks passed")
+    let capture = try make("capture")
+    let recorder = capture.agent(client)
+    let db = capture.store.mainContext
+    let topic = "项目组现在准备写一个 IR to Lean 的转换器"
+    let request = "我没具体的规划，先记一下吧，后面排期"
+    db.insert(ChatMessage(role: .user, content: topic, createdAt: .now.addingTimeInterval(-4)))
+    db.insert(
+      ChatMessage(
+        role: .assistant, content: "想让我帮你记成待办吗？如果要记，跟我说下有没有时间点。",
+        createdAt: .now.addingTimeInterval(-2)))
+    try db.save()
+    await recorder.sendMessage(request)
+    let captured = try db.fetch(FetchDescriptor<NudgeItem>()).filter {
+      $0.content.contains("IR to Lean")
+    }
+    precondition(captured.count == 1 && recorder.confirmationMessageID == nil, "先记录后排期不应再确认")
+    precondition(
+      captured[0].kind == .openAction && captured[0].targetDate == nil
+        && captured[0].reminderDate == nil && capture.notificationChanges == 0)
+    precondition(recorder.undoMessageID != nil)
+    await recorder.sendMessage("撤销")
+    let afterUndo = try db.fetch(FetchDescriptor<NudgeItem>()).filter { $0.status == .active }.count
+    precondition(afterUndo == 2)
+    for topic in ["我准备写报告和做展示", "项目组准备写一个", "我打算取消活动", "我准备买牛奶"] {
+      let uncertain = try make("capture")
+      let store = uncertain.store.mainContext
+      let age = topic == "我准备买牛奶" ? 360.0 : 6.0
+      store.insert(
+        ChatMessage(role: .user, content: topic, createdAt: .now.addingTimeInterval(-age)))
+      store.insert(
+        ChatMessage(role: .assistant, content: "帮你记成待办吗？", createdAt: .now.addingTimeInterval(-2)))
+      try store.save()
+      let agent = uncertain.agent(client)
+      await agent.sendMessage(request)
+      let untouched = try uncertain.unchanged()
+      precondition(untouched && agent.confirmationMessageID == nil)
+    }
+    let homework = try make("wrong")
+    let planner = homework.agent(client)
+    let futureDate = Calendar.current.date(byAdding: .day, value: 2, to: .now)!
+    let day = Calendar.current.component(.day, from: futureDate)
+    let month = Calendar.current.component(.month, from: futureDate)
+    let dateText = "\(month)月\(day)号"
+    for instruction in ["机器学习作业 " + dateText, "机器学习作业 " + dateText + " ddl"] {
+      await planner.sendMessage(instruction)
+      let safe = try homework.unchanged()
+      let answer = try homework.lastReply()?.content ?? ""
+      precondition(
+        safe && planner.confirmationMessageID == nil && answer.contains("几点")
+          && !answer.contains("00:00"), "只有日期不能猜零点")
+    }
+    await planner.sendMessage("截止时间为\(month)月\(day)日23:59:59")
+    let assignments = try homework.store.mainContext.fetch(FetchDescriptor<NudgeItem>()).filter {
+      $0.content == "机器学习作业"
+    }
+    precondition(assignments.count == 1 && planner.confirmationMessageID == nil)
+    let expected = Calendar.current.date(bySettingHour: 23, minute: 59, second: 59, of: futureDate)
+    precondition(
+      assignments[0].targetDate == expected
+        && assignments[0].reminderDate == expected?.addingTimeInterval(-1200)
+        && homework.notificationChanges == 1)
+    precondition(planner.undoMessageID != nil)
+    let receipt = try homework.lastReply()
+    precondition(
+      receipt?.content.contains("提前 20 分钟") == true && receipt?.content.contains("23:59:59") == true
+    )
+    let soon = Date(timeIntervalSince1970: 1800000000)
+    let early = DateResolver.deadlineReminder(for: soon, now: soon.addingTimeInterval(-90))
+    precondition(DateResolver.leadDescription(target: soon, reminder: early) == "提前 45 秒")
+    print("Context capture, deadline clarification and actual lead time passed")
     let trial = try make("wrong")
     let items = [trial.first, trial.second]
     let call = AIToolCallDTO(
@@ -215,6 +452,34 @@ enum AgentChecks {
       let unchanged = try fixture.unchanged()
       precondition(unchanged)
     }
+    for (input, seconds) in [
+      ("提醒我一分钟后喝水", 60), ("10 分钟后喝水", 600), ("过半小时吃药", 1800),
+      ("请提醒我 30 秒后关火", 30), ("十分钟后提醒我喝水", 600),
+    ] {
+      let trial = try make("wrong")
+      let agent = trial.agent(client)
+      await agent.sendMessage(input)
+      let stored = try trial.store.mainContext.fetch(FetchDescriptor<NudgeItem>())
+      guard stored.count == 3, let item = stored.first(where: { $0.reminderDate != nil }),
+        let reminder = item.reminderDate, let undo = agent.undoMessageID
+      else { fatalError("明确提醒没有直接保存：\(input)") }
+      precondition(agent.testRoute == "local" && agent.confirmationMessageID == nil)
+      precondition(
+        item.targetDate == reminder && abs(reminder.timeIntervalSinceNow - Double(seconds)) < 3)
+      precondition(item.content == String(input.suffix(2)) && trial.notificationChanges == 1)
+      agent.undoLastChange(undo)
+      precondition(item.status == .dismissed && trial.notificationChanges == 2)
+    }
+    let clockTrial = try make("wrong")
+    let clockAgent = clockTrial.agent(client)
+    await clockAgent.sendMessage("明晚八点吃药")
+    let clockItems = try clockTrial.store.mainContext.fetch(FetchDescriptor<NudgeItem>())
+    guard let medicine = clockItems.first(where: { $0.content == "吃药" }),
+      let time = medicine.reminderDate
+    else { fatalError("缺少定时提醒") }
+    precondition(clockAgent.confirmationMessageID == nil && clockTrial.notificationChanges == 1)
+    precondition(medicine.targetDate == time && Calendar.current.isDateInTomorrow(time))
+    precondition(Calendar.current.component(.hour, from: time) == 20)
     let fast = try make("wrong")
     let fastAgent = fast.agent(client)
     await fastAgent.sendMessage("明早九点提醒我交周报")
@@ -232,10 +497,16 @@ enum AgentChecks {
     fastAgent.undoLastChange(fastReply.id)
     fastAgent.undoLastChange(fastReply.id)
     precondition(report.status == .dismissed && fast.notificationChanges == 2)
-    for text in ["明早九点提醒我交报告", "十分钟后提醒我喝水", "明天下午三点半提醒我开会", "后天15:30提醒我买牛奶"] {
+    for text in [
+      "明早九点提醒我交报告", "十分钟后提醒我喝水", "明晚八点吃药", "提醒我明天08:30吃药", "明天下午三点半提醒我开会", "后天15:30提醒我买牛奶",
+    ] {
       precondition(SimpleReminder(text) != nil, text)
     }
     for text in [
+      "5分钟后提醒我喝水，6分钟后喝药", "那个啥，推迟一分钟再喝吧",
+      "提醒我一分钟后喝水再吃药", "提醒我一分钟后别喝水", "提醒我一分钟后还是两分钟后喝水", "十分钟后喝水吗",
+      "明天八点吃药", "明晚八点一刻吃药", "明晚八点半还是九点吃药", "每天晚上八点吃药",
+      "10分钟后喝水了吗", "半小时后取消会议", "提醒我明天25:00吃药", "10分钟后喝水并吃药",
       "明早提醒我交报告", "明早九点或十点提醒我交报告", "明天25点提醒我喝水",
       "明早九点提醒我交报告，算了", "十分钟后提醒我做那个", "明早九点提醒我给他打电话",
       "十分钟后提醒我", "明天三点提醒我开会", "明早九点提醒我喝水然后开会",

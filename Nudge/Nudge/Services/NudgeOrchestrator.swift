@@ -6,6 +6,7 @@ import SwiftData
 @MainActor
 protocol AgentSettings {
   var isConfigured: Bool { get }
+  var imageConfiguration: AIClientConfiguration? { get }
   func makeClientConfiguration(timeoutInterval: TimeInterval) -> AIClientConfiguration
 }
 
@@ -41,6 +42,9 @@ final class NudgeOrchestrator {
     case changes(TurnReview)
     case trash(ScheduleClear)
     case clearChat(expiry: Date)
+    case date(DeadlineDraft)
+    case overdue(OverdueDraft)
+    case footprint(OverdueDraft.Reference)
   }
   private var pending: Pending? {
     didSet { if pending == nil { confirmationMessageID = nil } }
@@ -49,9 +53,11 @@ final class NudgeOrchestrator {
   // 因此成功和错误回调都要先核对本轮标识，避免旧回复覆盖新状态。
   private var generation = UUID()
   var syncEnabled = false
+  let imageImport: ImageScheduleImport
 
   /// 云端导入可能使本轮上下文、待确认目标或撤销按钮失效。
   func invalidateConversationState() {
+    imageImport.cancel()
     pending = nil
     clarification = nil
     generation = UUID()
@@ -73,7 +79,24 @@ final class NudgeOrchestrator {
     self.modelContext = modelContext
     self.settingsStore = settingsStore
     self.openAIClient = openAIClient
+    self.imageImport = ImageScheduleImport(client: openAIClient) {
+      settingsStore.imageConfiguration
+    }
     self.notificationManager = notificationManager
+  }
+
+  /// 只接受聊天确认或核对页勾选的新增项。同步提交前重新检查时间、重复项和当前库版本。
+  func importImageSchedule(_ rows: [ImageScheduleDraft]) throws {
+    guard !isProcessing else { throw NudgeKernel.Clarification("正在处理上一条消息，请稍后再试。") }
+    let review = try ImageScheduleDraft.review(
+      rows, items: modelContext.fetch(FetchDescriptor<NudgeItem>()))
+    let message = try review.commit(
+      in: modelContext, notifications: notificationManager, source: .chat,
+      acknowledgement: "已从图片添加 \(rows.count) 条日程。")
+    invalidateConversationState()
+    if rows.count == 1, let item = message.linkedItems?.first {
+      lastCreation = (message.id, item.id, item.updatedAt)
+    }
   }
 
   // MARK: - Chat Flow
@@ -91,7 +114,47 @@ final class NudgeOrchestrator {
     modelContext.insert(userMessage)
     try? modelContext.save()
 
+    if handleImageReply(trimmed, source: source) { return }
     await processUserTurn(for: userMessage, focusedItem: nil)
+  }
+
+  /// 图片只接受当前主对话的明确答复。旧确认、跨入口回复和多条候选不能触发批量写入。
+  private func handleImageReply(_ input: String, source: ChatMessageSource) -> Bool {
+    guard let start = imageImport.started else { return false }
+    let ambiguous = pending != nil || clarification != nil
+    pending = nil
+    clarification = nil
+    guard source == .chat else {
+      imageImport.cancel()
+      return false
+    }
+    if ["先不加", "不用了", "算了", "取消", "先不改"].contains(input) {
+      imageImport.cancel()
+      reply("好，没有添加日程。", source: source)
+      return true
+    }
+    guard ["确认", "确认执行", "添加", "加上", "添加日程"].contains(input) else {
+      imageImport.cancel()
+      return false
+    }
+    guard !imageImport.reading else {
+      reply("还在读取图片，请等我读完再确认。", source: source)
+      return true
+    }
+    guard !ambiguous, Date.now.timeIntervalSince(start) < 300,
+      imageImport.rows.count == 1, imageImport.error == nil
+    else {
+      reply("还没添加。请在图片下方核对要添加的日程。", source: source)
+      return true
+    }
+    do {
+      try importImageSchedule(imageImport.rows)
+    } catch let question as NudgeKernel.Clarification {
+      reply(question.question, source: source)
+    } catch {
+      reply("没能保存，请重试。", source: source)
+    }
+    return true
   }
 
   func retryFailedMessage(_ assistantErrorMessage: ChatMessage) async {
@@ -129,6 +192,7 @@ final class NudgeOrchestrator {
       targetItem.notificationIdentifier == event.requestIdentifier
     else { return }
 
+    imageImport.cancel()
     pending = nil
     clarification = nil
     generation = UUID()
@@ -282,14 +346,67 @@ final class NudgeOrchestrator {
       undoLastChange(id)
       return
     }
+    let previous = pending
     let recent = lastCreation
+    var dateDraft: DeadlineDraft?
+    if case let .date(draft) = pending { dateDraft = draft }
     if handleConfirmation(userMessage.content, source: userMessage.source) { return }
     if userMessage.content.contains(#/(清空|删除|清除|抹掉)(本机的?)?(全部|所有)数据/#) {
       reply("没有改动。若要永久清空，请打开「设置 → 数据管理 → 清空全部数据」。", source: userMessage.source)
       return
     }
+    if let query = ScheduleQuery(userMessage.content) {
+      clarification = nil
+      do {
+        let items = try modelContext.fetch(FetchDescriptor<NudgeItem>())
+        reply(query.answer(items), source: userMessage.source)
+      } catch {
+        reply("暂时无法读取日程，请稍后重试。", source: userMessage.source)
+      }
+      return
+    }
     if requestChatClear(userMessage.content, source: userMessage.source) { return }
     if handleTrashCommand(userMessage.content, source: userMessage.source) { return }
+    if focusedItem == nil, handleOverdue(userMessage, previous: previous) { return }
+    if clarification == nil, focusedItem == nil {
+      do {
+        if dateDraft != nil || userMessage.content.contains(#/[号日:：]/#),
+          let result = try DeadlineDraft.parse(
+            userMessage.content, previous: dateDraft,
+            source: userMessage.source, items: modelContext.fetch(FetchDescriptor<NudgeItem>()))
+        {
+          switch result {
+          case let .ask(draft, question):
+            pending = .date(draft)
+            reply(question, source: userMessage.source)
+          case let .save(review, acknowledgement):
+            commit(review, source: userMessage.source, acknowledgement: acknowledgement)
+          }
+          return
+        }
+        if let review = try SimpleCapture.completedActivity(userMessage.content, in: modelContext),
+          !review.needsConfirmation, let activity = review.proposal.createdItems.first
+        {
+          commit(review, source: userMessage.source, acknowledgement: "已记下今天的\(activity.content)。")
+          return
+        }
+        if let review = try SimpleCapture.review(for: userMessage, in: modelContext),
+          !review.needsConfirmation
+        {
+          #if DEBUG
+            testRoute = "local"
+          #endif
+          commit(review, source: userMessage.source, acknowledgement: "已记下，暂不排期。")
+          return
+        }
+      } catch let question as NudgeKernel.Clarification {
+        reply(question.question, source: userMessage.source)
+        return
+      } catch {
+        reply("暂时无法读取待办，请稍后重试。", source: userMessage.source)
+        return
+      }
+    }
     if let recent, let item = fetchItem(by: recent.itemID),
       item.status == .active, item.updatedAt == recent.revision, item.kind == .scheduledAction,
       Date.now.timeIntervalSince(item.updatedAt) < 300,
@@ -428,6 +545,62 @@ final class NudgeOrchestrator {
     }
   }
 
+  /// 从完成列表选定原记录，等用户给出时间后才改动。
+  func correctFootprint(_ item: NudgeItem, source: ChatMessageSource) {
+    guard !isProcessing, item.kind == .completedLog, item.status == .completed else { return }
+    invalidateConversationState()
+    let draft = OverdueDraft(source: source, original: .init(item, source: source))
+    pending = .overdue(draft)
+    reply(draft.question, source: source)
+  }
+
+  private func handleOverdue(_ message: ChatMessage, previous: Pending?) -> Bool {
+    let source = message.source
+    guard source == .chat || source == .menuBar else { return false }
+    let text = message.content
+    if case let .overdue(draft) = previous {
+      guard draft.source == source else {
+        reply("请回到原对话重新补录事项和时间。", source: source)
+        return true
+      }
+      continueOverdue(draft, input: text)
+      return true
+    }
+    guard text.contains("逾期") else { return false }
+    clarification = nil
+    if text.wholeMatch(of: #/(?:没|未|没有)完成[啊呀，, ]*是?逾期了?[。！!]?/#) != nil {
+      guard case let .footprint(ref) = previous, ref.source == source,
+        Date.now.timeIntervalSince(ref.revision) < 300, let item = fetchItem(by: ref.id),
+        item.updatedAt == ref.revision
+      else {
+        reply("要更正哪一条？请在完成列表中点「… → 更正为逾期待办」。", source: source)
+        return true
+      }
+      correctFootprint(item, source: source)
+      return true
+    }
+    guard text.contains(#/补记|记一下|记下|记录/#) else { return false }
+    continueOverdue(OverdueDraft(source: source), input: text)
+    return true
+  }
+
+  private func continueOverdue(_ draft: OverdueDraft, input: String) {
+    var draft = draft
+    do {
+      guard let target = try draft.read(input) else {
+        pending = .overdue(draft)
+        reply(draft.question, source: draft.source)
+        return
+      }
+      let (message, item) = try draft.save(target, in: modelContext)
+      if draft.original == nil { lastCreation = (message.id, item.id, item.updatedAt) }
+    } catch let ask as NudgeKernel.Clarification {
+      reply(ask.question, source: draft.source)
+    } catch {
+      reply("没能保存这条逾期待办，请稍后重试。", source: draft.source)
+    }
+  }
+
   // MARK: - Confirmation
 
   /// 只接受最新确认气泡的操作，忽略历史按钮和重复点击。
@@ -459,6 +632,12 @@ final class NudgeOrchestrator {
     switch previous {
     case let .changes(review): commit(review, source: source)
     case let .trash(plan): commitTrash(plan, source: source)
+    case let .overdue(draft) where draft.source == source:
+      continueOverdue(draft, input: text)
+    case .footprint, .overdue:
+      reply("没有待确认的操作。", source: source)
+    case .date:
+      reply("还缺少具体时间。请告诉我哪件事、哪天几点截止或提醒？", source: source)
     case let .clearChat(expiry):
       guard expiry > .now else {
         reply("确认已过期，对话已保留。", source: source)
@@ -794,9 +973,13 @@ final class NudgeOrchestrator {
         in: modelContext, notifications: notificationManager, source: source,
         acknowledgement: acknowledgement)
       if review.proposal.createdItems.count == 1, review.proposal.itemUpdates.isEmpty,
-        let item = message.linkedItems?.first, item.status == .active
+        let item = message.linkedItems?.first
       {
-        lastCreation = (message.id, item.id, item.updatedAt)
+        if item.status == .active {
+          lastCreation = (message.id, item.id, item.updatedAt)
+        } else if item.kind == .completedLog {
+          pending = .footprint(.init(item, source: source))
+        }
       }
     } catch let ask as NudgeKernel.Clarification {
       reply(ask.question, source: source)

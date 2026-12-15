@@ -6,6 +6,7 @@
   @MainActor
   final class AgentTrials: AgentSettings, ReminderScheduling {
     let configuration: AIClientConfiguration
+    var imageConfiguration: AIClientConfiguration?
     let store: ModelContainer
     let first = NudgeItem(kind: .openAction, content: "交数学报告")
     let second = NudgeItem(kind: .openAction, content: "交实验报告")

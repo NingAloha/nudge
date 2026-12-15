@@ -69,19 +69,7 @@ nonisolated enum DateResolver {
         return .failure(.invalidRelativeDuration)
       }
 
-      let reminder: Date
-      if isDeadline {
-        let remaining = target.timeIntervalSince(now)
-        if remaining > 25 * 60 {
-          reminder = target.addingTimeInterval(-20 * 60)
-        } else if remaining > 20 {
-          reminder = now.addingTimeInterval(max(10, min(300, remaining * 0.5)))
-        } else {
-          reminder = now.addingTimeInterval(remaining / 2)
-        }
-      } else {
-        reminder = target
-      }
+      let reminder = isDeadline ? deadlineReminder(for: target, now: now) : target
 
       return .success(
         ResolvedSchedule(
@@ -120,19 +108,7 @@ nonisolated enum DateResolver {
         return .failure(.invalidCalendarComponents("时间不存在或已经过去"))
       }
 
-      let reminder: Date
-      if isDeadline {
-        let remaining = target.timeIntervalSince(now)
-        if remaining > 25 * 60 {
-          reminder = target.addingTimeInterval(-20 * 60)
-        } else if remaining > 20 {
-          reminder = now.addingTimeInterval(max(10, min(300, remaining * 0.5)))
-        } else {
-          reminder = now.addingTimeInterval(remaining / 2)
-        }
-      } else {
-        reminder = target
-      }
+      let reminder = isDeadline ? deadlineReminder(for: target, now: now) : target
 
       return .success(
         ResolvedSchedule(
@@ -146,24 +122,51 @@ nonisolated enum DateResolver {
     }
   }
 
+  /// 临近截止时缩短等待时间。按落库的秒级精度计算，避免提示与实际调度相差一秒。
+  static func deadlineReminder(for target: Date, now: Date) -> Date {
+    let remaining = target.timeIntervalSince(now)
+    if remaining > 25 * 60 { return target.addingTimeInterval(-20 * 60) }
+    let delay = min(300, remaining / 2)
+    return Date(
+      timeIntervalSince1970: now.addingTimeInterval(delay).timeIntervalSince1970.rounded(.down))
+  }
+
+  static func leadDescription(target: Date, reminder: Date) -> String {
+    let seconds = Int(target.timeIntervalSince(reminder).rounded())
+    guard seconds > 0 else { return "准时" }
+    let units = [
+      (seconds / 86400, "天"), (seconds / 3600 % 24, "小时"),
+      (seconds / 60 % 60, "分钟"), (seconds % 60, "秒"),
+    ]
+    return "提前 " + units.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " ")
+  }
+
+  static func deadlineDescription(target: Date, reminder: Date, now: Date = .now) -> String {
+    let end = formatDisplayTime(target, now: now)
+    let start = formatDisplayTime(reminder, now: now)
+    return "\(end) 截止，\(leadDescription(target: target, reminder: reminder))提醒（\(start)）"
+  }
+
   static func formatDisplayTime(_ date: Date, now: Date = .now, calendar: Calendar = .current)
     -> String
   {
     let interval = abs(date.timeIntervalSince(now))
+    let clock = calendar.component(.second, from: date) == 0 ? "HH:mm" : "HH:mm:ss"
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "zh_CN")
 
     if calendar.isDate(date, inSameDayAs: now) {
-      formatter.dateFormat = interval < 120 ? "HH:mm:ss" : "HH:mm"
+      formatter.dateFormat = interval < 120 ? "HH:mm:ss" : clock
       return formatter.string(from: date)
     }
     if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
       calendar.isDate(date, inSameDayAs: tomorrow)
     {
-      formatter.dateFormat = "HH:mm"
+      formatter.dateFormat = clock
       return "明天 \(formatter.string(from: date))"
     }
-    formatter.dateFormat = "M月d日 HH:mm"
+    let sameYear = calendar.isDate(date, equalTo: now, toGranularity: .year)
+    formatter.dateFormat = (sameYear ? "M月d日 " : "yyyy年M月d日 ") + clock
     return formatter.string(from: date)
   }
 }
@@ -221,7 +224,7 @@ enum NudgeKernel {
   static func deadlineRequested(_ text: String) -> Bool {
     guard !["不是截止", "不用提前", "不要提前", "别提前"].contains(where: text.contains) else { return false }
     return text.range(
-      of: #"(截止|截至|最迟|最晚|点半?之?前|分之?前|[0-9]{1,2}[:：][0-9]{2}之?前|deadline)"#,
+      of: #"(截止|截至|最迟|最晚|点半?之?前|分之?前|[0-9]{1,2}[:：][0-9]{2}之?前|deadline|ddl)"#,
       options: [.regularExpression, .caseInsensitive]) != nil
   }
 

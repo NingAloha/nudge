@@ -6,6 +6,7 @@ import Observation
 @Observable
 final class SettingsStore {
   private enum Keys {
+    static let localImages = "nudge.ai.localImages"
     static let selectedPreset = "nudge.ai.selectedPreset"
     static let baseURL = "nudge.ai.baseURL"
     static let model = "nudge.ai.model"
@@ -15,6 +16,15 @@ final class SettingsStore {
 
   private let userDefaults: UserDefaults
   private let keychain: KeychainStore
+
+  var localImages: Bool {
+    didSet { userDefaults.set(localImages, forKey: Keys.localImages) }
+  }
+
+  var imageConfiguration: AIClientConfiguration? {
+    guard !localImages, isConfigured else { return nil }
+    return makeClientConfiguration(timeoutInterval: 45)
+  }
 
   var selectedPreset: AIProviderPreset {
     didSet {
@@ -59,6 +69,7 @@ final class SettingsStore {
   ) {
     self.userDefaults = userDefaults
     self.keychain = keychain
+    self.localImages = userDefaults.bool(forKey: Keys.localImages)
 
     let presetRaw =
       userDefaults.string(forKey: Keys.selectedPreset) ?? AIProviderPreset.openai.rawValue
@@ -95,6 +106,7 @@ final class SettingsStore {
     resettingKey = true
     apiKey = ""
     resettingKey = false
+    localImages = false
     applyPreset(.openai)
     globalHotKeyEnabled = true
     return true

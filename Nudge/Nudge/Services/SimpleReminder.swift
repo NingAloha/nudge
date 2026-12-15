@@ -9,11 +9,41 @@ nonisolated struct SimpleReminder {
   init?(_ raw: String, now: Date = .now, calendar: Calendar = .current) {
     let text = raw.trimmingCharacters(
       in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "。！!")))
-    guard let match = text.wholeMatch(of: #/^(?:请|帮我)?(.{1,24}?)(?:提醒我|叫我)(.{1,50})$/#) else {
-      return nil
+    let clockPattern =
+      #/(今天|明天|后天|今|明)?(早上|上午|下午|晚上|早|晚|中午)?\s*([0-9一二两三四五六七八九十]+)(?:点(半|[0-9一二两三四五六七八九十]+分)?|[:：]([0-9]{2}))/#
+    let time: String
+    let subject: String
+    let command = text.prefixMatch(of: #/(?:请|帮我)?(?:提醒我|叫我)\s*/#)
+    if command == nil, let match = text.wholeMatch(of: #/^(?:请|帮我)?(.{1,24}?)(?:提醒我|叫我)(.{1,50})$/#)
+    {
+      time = match.1.trimmingCharacters(in: .whitespaces)
+      subject = match.2.trimmingCharacters(in: .whitespaces)
+    } else {
+      // 先分离句首指令，再从剩余文本开头取时间。无指令的简写只接受独立的日常动作。
+      let rest = String(text[(command?.range.upperBound ?? text.startIndex)...])
+      let interval = #/(再过|过)?(半个?小时|[0-9一二两三四五六七八九十]+\s*(?:个半小时|个?小时|分钟?|秒钟?))(后)?/#
+      if let match = rest.prefixMatch(of: interval), match.1 != nil || match.3 != nil {
+        time = String(match.2) + "后"
+        subject = rest[match.range.upperBound...].trimmingCharacters(in: .whitespaces)
+      } else if let match = rest.prefixMatch(of: clockPattern) {
+        time = String(match.0)
+        subject = rest[match.range.upperBound...].trimmingCharacters(in: .whitespaces)
+      } else {
+        return nil
+      }
+      guard subject.count <= 50,
+        !subject.contains(
+          #/^(?:[0-9零一二两三四五六七八九十]|半|刻|分|秒|钟|左右|之前|之后|前|后|到|至|再)|截止|截至|(?i:ddl|deadline)|提醒|叫我|推迟|延后|提前|删除|清空|并|再|吗|呢|是否|已经|好像|也许|大概|大约/#
+        )
+      else { return nil }
+      if command == nil {
+        guard
+          subject.wholeMatch(
+            of: #/喝水|喝杯水|喝点水|喝药|吃药|服药|吃饭|吃早饭|吃午饭|吃晚饭|起床|睡觉|休息|休息一下|站起来|活动一下|关火|开会|出门|取快递|交作业|交报告/#)
+            != nil
+        else { return nil }
+      }
     }
-    let time = match.1.trimmingCharacters(in: .whitespaces)
-    let subject = match.2.trimmingCharacters(in: .whitespaces)
     let uncertain = [
       "不", "没", "别", "如果", "取消", "算了", "等会", "再说", "或者", "还是", "那个",
       "这件", "那件", "他", "她", "它", "待定", "可能", "应该", "先", "然后", "再提醒", "改成",

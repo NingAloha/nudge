@@ -189,21 +189,26 @@ final class NudgeItem {
 
   // MARK: - Today's Time Mirror Helpers
 
-  /// 是否属于指定日期「已走过的足迹」
+  /// 兼容缺少完成时间的旧活动记录。撤销、取消和回收站中的事项不计入完成数。
+  var footprintDate: Date? {
+    guard status == .completed else { return nil }
+    return completedAt ?? (kind == .completedLog ? createdAt : nil)
+  }
+
   func isFootprint(on day: Date = .now, calendar: Calendar = .current) -> Bool {
-    guard status != .cleared else { return false }
-    if kind == .completedLog {
-      return calendar.isDate(createdAt, inSameDayAs: day)
-    }
-    if status == .completed, let completedAt {
-      return calendar.isDate(completedAt, inSameDayAs: day)
-    }
-    return false
+    guard let footprintDate else { return false }
+    return calendar.isDate(footprintDate, inSameDayAs: day)
   }
 
   /// 是否属于「后面还有啥没干」的活跃行动项
   var isActiveAction: Bool {
     status == .active && (kind == .scheduledAction || kind == .openAction)
+  }
+
+  /// 逾期只反映未完成事项的目标时间。提前提醒或稍后再提醒均不改变截止时间。
+  func isOverdue(at now: Date) -> Bool {
+    guard isActiveAction, let targetDate else { return false }
+    return targetDate < now
   }
 
   /// 供「今日双向时间镜」使用的紧迫度排序（有时间锚点的按时间升序，无时间锚点的按创建时间排后；无逾期惩罚）

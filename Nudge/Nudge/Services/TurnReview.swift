@@ -109,11 +109,31 @@ struct TurnReview {
   /// - Throws: 无法安全确定用户意图或执行参数时抛出 `NudgeKernel.Clarification`。
   static func check(
     _ proposed: NudgeTurnResponseDTO, input: String, items: [NudgeItem],
-    continuesDraft: Bool = false, now: Date = .now
+    continuesDraft: Bool = false, reviewedImage: Bool = false, now: Date = .now
   ) throws -> Self {
     typealias Ask = NudgeKernel.Clarification
     let dto = try normalizeReschedule(proposed, input: input, items: items)
     let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.wholeMatch(of: #/就记这个就行了?[。！!]?/#) != nil {
+      throw Ask("要记录哪件事？请告诉我名称和状态。")
+    }
+    // 逾期之后仍可明确完成已有待办，不能仅凭经过的时刻新增完成记录。
+    let missed = #/错过|未参加|没参加|未完成|没完成|没有完成|没做完|没去|未提交|没交|没开/#
+    let overdue = text.contains("逾期")
+    let explicitlyDone = text.contains(#/标记(?:为)?完成|已经?(?:交了|提交|完成|做完)|搞定了/#)
+    let bareClock =
+      text.contains(#/[0-9一二两三四五六七八九十](?:点|[:：][0-9]{2})/#)
+      && !text.contains(#/完|已|刚|过了|了|搞定/#)
+    if dto.createdItems.contains(where: {
+      $0.kind == .completedLog
+        && ($0.content.contains(missed) || $0.content.contains("逾期") || text.contains(missed)
+          || overdue || bareClock)
+    })
+      || ((text.contains(missed) || (overdue && !explicitlyDone) || bareClock)
+        && dto.itemUpdates.contains(where: { $0.action == .complete }))
+    {
+      throw Ask("没有记为完成。要补记逾期待办，请告诉我事项和原定时间。")
+    }
     var lines: [String] = []
     var revisions: [UUID: Date] = [:]
     var titles = Set<String>()
@@ -142,8 +162,9 @@ struct TurnReview {
       expires = min(expires, reminder)
       hasSchedule = true
       let time = DateResolver.formatDisplayTime(reminder, now: now)
-      let targetTime = DateResolver.formatDisplayTime(target, now: now)
-      return target == reminder ? "，\(time) 提醒" : "，\(time) 提醒，\(targetTime) 截止"
+      return target == reminder
+        ? "，\(time) 提醒"
+        : "，" + DateResolver.deadlineDescription(target: target, reminder: reminder, now: now)
     }
 
     for creation in dto.createdItems {
@@ -151,7 +172,10 @@ struct TurnReview {
       guard !["待定提醒", "内容待补充", "待定事项", "未指定内容"].contains(where: name.contains) else {
         throw Ask("具体要提醒你做什么？")
       }
-      guard titles.insert(name.lowercased()).inserted else {
+      // 图片预览里同名课程可能出现在不同日期。模型提案仍按标题去重。
+      let key =
+        reviewedImage ? name.lowercased() + "|" + (creation.targetTimeISO ?? "") : name.lowercased()
+      guard titles.insert(key).inserted else {
         throw Ask("「\(name)」出现了多次。你想记录一次，还是分成不同的事项？")
       }
       if creation.kind != .scheduledAction
