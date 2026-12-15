@@ -79,9 +79,20 @@ struct SettingsView: View {
       }
     }
     .formStyle(.grouped)
-    .navigationTitle(destination.title)
-    #if os(iOS)
-      .navigationBarTitleDisplayMode(.inline)
+    #if os(macOS)
+      // Settings 场景会居中排列自动生成的工具栏项。把返回操作与详情标题放在同一行。
+      .navigationBarBackButtonHidden()
+      .navigationTitle("设置")
+      .safeAreaInset(edge: .top, spacing: 0) {
+        if destination != .home {
+          SettingsDetailHeader(title: destination.title) { path = [] }
+        }
+      }
+    #else
+      .navigationTitle(destination.title)
+        #if os(iOS)
+          .navigationBarTitleDisplayMode(.inline)
+        #endif
     #endif
     .toolbar {
       if isSheet {
@@ -374,6 +385,16 @@ struct SettingsView: View {
       }
 
       Toggle("优先使用 Structured Outputs", isOn: structuredOutputsBinding)
+      Toggle(
+        "图片仅在本机识别",
+        isOn: Binding(
+          get: { settings.localImages }, set: { settings.localImages = $0 }))
+      if settings.localImages || !settings.isConfigured {
+        Text("使用本机识别图片，不上传图片。").font(.caption).foregroundStyle(.secondary)
+      } else {
+        Text("图片会发送给 \(settings.makeClientConfiguration().imageModel) 识别，可能产生费用。请求失败时改用本机识别。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
 
       HStack {
         Button {
@@ -566,6 +587,35 @@ struct SettingsView: View {
     #endif
   }
 }
+
+#if os(macOS)
+  private struct SettingsDetailHeader: View {
+    let title: String
+    let back: () -> Void
+
+    var body: some View {
+      HStack(spacing: 8) {
+        Button(action: back) {
+          Image(systemName: "chevron.backward")
+            .font(.body.weight(.semibold))
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("[", modifiers: .command)
+        .accessibilityLabel("返回设置")
+        .help("返回设置 (⌘[)")
+
+        Text(title)
+          .font(.headline)
+          .accessibilityAddTraits(.isHeader)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 16)
+      .padding(.top, 8)
+    }
+  }
+#endif
 
 private struct ConnectionTestResult {
   let succeeded: Bool

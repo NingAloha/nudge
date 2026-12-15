@@ -9,6 +9,7 @@ struct ChatTimelineView: View {
   let itemsByID: [UUID: NudgeItem]
   let isProcessing: Bool
   var isCompact: Bool = false
+  var imageImport: ImageScheduleImport?
   let onSelectSuggestion: (String) -> Void
   let onRetryMessage: (ChatMessage) -> Void
 
@@ -20,7 +21,7 @@ struct ChatTimelineView: View {
 
   var body: some View {
     let rows = validMessages
-    if rows.isEmpty && !isProcessing {
+    if rows.isEmpty && !isProcessing && imageImport?.started == nil {
       ScrollView {
         ChatWelcomeView(isCompact: isCompact) { prompt in
           HapticsManager.lightTap()
@@ -35,10 +36,14 @@ struct ChatTimelineView: View {
   }
 
   private func conversation(_ rows: [ChatMessage]) -> some View {
-    ScrollViewReader { proxy in
+    let insertion = imageImport?.started.map { start in
+      rows.firstIndex { $0.createdAt > start } ?? rows.count
+    }
+    return ScrollViewReader { proxy in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: isCompact ? 10 : 14) {
           ForEach(Array(rows.enumerated()), id: \.element.id) { index, message in
+            if insertion == index, let imageImport { ImageScheduleTurn(importer: imageImport) }
             if index == 0
               || !Calendar.current.isDate(rows[index - 1].createdAt, inSameDayAs: message.createdAt)
             {
@@ -50,6 +55,10 @@ struct ChatTimelineView: View {
               isCompact: isCompact,
               onRetry: message.deliveryState == .failed ? { onRetryMessage(message) } : nil
             )
+          }
+
+          if insertion == rows.count, let imageImport {
+            ImageScheduleTurn(importer: imageImport)
           }
 
           if isProcessing {
@@ -66,6 +75,15 @@ struct ChatTimelineView: View {
       .scrollDismissesKeyboard(.interactively)
       .onAppear {
         scrollToBottom(proxy: proxy, animated: false)
+      }
+      .onChange(of: imageImport?.started) { _, _ in
+        scrollToBottom(proxy: proxy, animated: true)
+      }
+      .onChange(of: imageImport?.reading) { _, _ in
+        if insertion == rows.count { scrollToBottom(proxy: proxy, animated: true) }
+      }
+      .onChange(of: imageImport?.thumbnail != nil) { _, _ in
+        if insertion == rows.count { scrollToBottom(proxy: proxy, animated: false) }
       }
       .onChange(of: messages.count) { _, _ in
         scrollToBottom(proxy: proxy, animated: true)

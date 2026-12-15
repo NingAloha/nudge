@@ -1,34 +1,63 @@
 import Foundation
 import SwiftUI
 
-/// 「今日双向时间镜」单行条目展示：支持轻点完成，严禁任何红色逾期惩罚样式
+/// 待办与完成记录共用一行布局。逾期仅强调时间，保留原有完成和清理入口。
 struct MirrorItemRowView: View {
   let item: NudgeItem
+  let now: Date
   var isCompact: Bool = false
   var onClear: (() -> Void)? = nil
+  let onCorrect: () -> Void
   var onToggleComplete: (() -> Void)? = nil
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      leadingControl
+    HStack(spacing: 7) {
+      leadingControl.frame(width: ComposerLayout.buttonSide, height: ComposerLayout.buttonSide)
 
-      Text(item.content)
-        .font(isCompact ? .callout : .subheadline)
-        .foregroundStyle(textStyle)
-        .strikethrough(item.status == .completed && item.kind != .completedLog, color: .secondary)
-        .lineLimit(isCompact ? 2 : 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(item.content)
+          .font(isCompact ? .callout : .subheadline)
+          .foregroundStyle(textStyle)
+          .lineLimit(isCompact ? 2 : 3)
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+        if item.isOverdue(at: now), let target = item.targetDate {
+          Label("已逾期 · 原定 " + DateResolver.formatDisplayTime(target), systemImage: "clock")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.red)
+            .fixedSize(horizontal: false, vertical: true)
+          if let reminder = item.reminderDate, reminder > now {
+            Text("下次提醒 " + DateResolver.formatDisplayTime(reminder))
+              .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          }
+        } else if item.status == .active, let target = item.targetDate,
+          let reminder = item.reminderDate, reminder < target
+        {
+          let lead = DateResolver.leadDescription(target: target, reminder: reminder)
+          let deadline = DateResolver.formatDisplayTime(target) + " 截止"
+          ViewThatFits(in: .horizontal) {
+            Text("\(deadline) · \(lead)提醒").fixedSize()
+            VStack(alignment: .leading, spacing: 2) {
+              Text(deadline)
+              Text("\(lead)提醒")
+            }
+          }
+          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        }
+      }
 
       if let trailingLabel {
         Text(trailingLabel)
           .font(.caption2.monospacedDigit())
           .foregroundStyle(.secondary)
-          .padding(.horizontal, 6)
-          .padding(.vertical, 2)
-          .background(Color.primary.opacity(0.05), in: Capsule())
+          .fixedSize()
       }
       if let onClear {
         Menu {
+          if item.kind == .completedLog && item.status == .completed {
+            Button("更正为逾期待办…", systemImage: "clock.arrow.circlepath", action: onCorrect)
+          }
           Button("移至回收站", systemImage: "trash", role: .destructive, action: onClear)
         } label: {
           Image(systemName: "ellipsis").foregroundStyle(.secondary)
@@ -39,13 +68,16 @@ struct MirrorItemRowView: View {
             #endif
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        #if os(macOS)
+          .menuStyle(.button)
+        #endif
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("更多操作，\(item.content)")
       }
     }
-    .padding(.vertical, isCompact ? 3 : 4)
+    .padding(.vertical, isCompact ? 1 : 4)
   }
 
   @ViewBuilder
@@ -72,8 +104,8 @@ struct MirrorItemRowView: View {
         item.status == .completed ? "恢复待办，\(item.content)" : "标记完成，\(item.content)")
 
     case .completedLog:
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: isCompact ? 13 : 14))
+      Image(systemName: "checkmark.circle")
+        .font(.system(size: isCompact ? 14 : 16))
         .foregroundStyle(.secondary)
 
     case .thought:
@@ -96,10 +128,11 @@ struct MirrorItemRowView: View {
       return Self.timeFormatter.string(from: time)
     }
 
-    if let targetDate = item.targetDate {
-      let formatted = Self.formatTargetDate(targetDate)
-      // 绝不使用红色逾期样式；过点后仅以平静次要文案展示
-      return targetDate < Date.now ? "原定 \(formatted)" : formatted
+    if let targetDate = item.targetDate, !item.isOverdue(at: now) {
+      if item.status == .active, let reminder = item.reminderDate, reminder < targetDate {
+        return nil
+      }
+      return Self.formatTargetDate(targetDate)
     }
 
     return nil

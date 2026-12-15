@@ -84,7 +84,8 @@
             items: items,
             isExpanded: $isMirrorExpanded,
             isCompact: true,
-            onClear: { orchestrator.toggleTrash($0) }
+            onClear: { orchestrator.toggleTrash($0) },
+            onCorrect: { orchestrator.correctFootprint($0, source: .menuBar) }
           ) { item in
             orchestrator.toggleCompletion(for: item)
           }

@@ -1,11 +1,22 @@
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(macOS)
   import AppKit
 #elseif os(iOS)
   import UIKit
 #endif
+
+enum ComposerLayout {
+  #if os(iOS)
+    static let buttonSide: CGFloat = 44
+    static let inset: CGFloat = 2
+  #else
+    static let buttonSide: CGFloat = 32
+    static let inset: CGFloat = 6
+  #endif
+}
 
 /// 底部零摩擦单输入框：支持文字、语音实时听写、macOS Enter 发送 / Shift+Enter 换行
 struct ChatComposerView: View {
@@ -23,12 +34,36 @@ struct ChatComposerView: View {
     environment.speechInputService
   }
 
+  @State private var rejectedPath = false
+
+  // 系统编辑器可能优先处理文件拖放。拒绝这次替换，保留原草稿和选中内容。
+  private var draft: Binding<String> {
+    Binding(
+      get: { text },
+      set: { value in
+        rejectedPath = ScheduleImage.containsImagePath(value)
+        if !rejectedPath { text = value }
+      })
+  }
+
+  private func receiveImage(_ providers: [NSItemProvider]) -> Bool {
+    guard !isCompact, !isProcessing, !speechService.isRecording else { return false }
+    let accepted = environment.orchestrator.imageImport.receive(providers)
+    if accepted { rejectedPath = false }
+    return accepted
+  }
+
   private var canSend: Bool {
     !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isProcessing
+      && !ScheduleImage.containsImagePath(text)
   }
 
   var body: some View {
     VStack(spacing: 8) {
+      if rejectedPath || ScheduleImage.containsImagePath(text) {
+        Label(isCompact ? "请在主窗口添加图片。" : "这里只收到图片路径，请用「＋」选择图片或将图片拖到聊天区。", systemImage: "photo")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       if let speechError = speechService.errorMessage, !speechError.isEmpty {
         speechPermissionBanner(message: speechError)
       }
@@ -46,30 +81,22 @@ struct ChatComposerView: View {
         .padding(.horizontal, 14)
       }
 
-      HStack(alignment: .bottom, spacing: 8) {
-        Button {
-          toggleSpeechInput()
-        } label: {
-          Image(systemName: speechService.isRecording ? "stop.circle.fill" : "mic")
-            .font(.system(size: isCompact ? 17 : 19))
-            .foregroundStyle(speechService.isRecording ? Color.accentColor : .secondary)
-            #if os(iOS)
-              .frame(width: 44, height: 44)
-            #else
-              .frame(width: 30, height: 30)
-            #endif
-            .contentShape(Rectangle())
-            .contentTransition(.symbolEffect(.replace))
+      HStack(spacing: 4) {
+        if !isCompact {
+          ImageScheduleButton()
+            .disabled(isProcessing || speechService.isRecording)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(speechService.isRecording ? "停止听写" : "语音输入")
-        .help(speechService.isRecording ? "停止听写" : "语音输入")
-
-        TextField("随想随说…", text: $text, axis: .vertical)
+        TextField("随想随说…", text: draft, axis: .vertical)
           .textFieldStyle(.plain)
           .font(isCompact ? .callout : .body)
           .lineLimit(1...5)
           .focused($isInputFocused)
+          .onDrop(of: [.image, .fileURL], isTargeted: nil, perform: receiveImage)
+          #if os(macOS)
+            .onPasteCommand(of: [.image, .fileURL]) { providers in
+              _ = receiveImage(providers)
+            }
+          #endif
           #if os(macOS)
             .onKeyPress(keys: [.return], phases: [.down]) { press in
               if press.modifiers.contains(.shift) {
@@ -80,21 +107,30 @@ struct ChatComposerView: View {
               return .handled
             }
           #endif
-          #if os(iOS)
-            .padding(.vertical, 11)
-          #else
-            .padding(.vertical, 6)
-          #endif
+          .padding(.vertical, 5)
+          .frame(minHeight: ComposerLayout.buttonSide)
+
+        Button {
+          toggleSpeechInput()
+        } label: {
+          Image(systemName: speechService.isRecording ? "stop.circle.fill" : "mic")
+            .font(.system(size: 17))
+            .foregroundStyle(speechService.isRecording ? Color.accentColor : .secondary)
+            .frame(width: ComposerLayout.buttonSide, height: ComposerLayout.buttonSide)
+            .contentShape(Rectangle())
+            .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(speechService.isRecording ? "停止听写" : "语音输入")
+        .help(speechService.isRecording ? "停止听写" : "语音输入")
 
         Button {
           triggerSendIfPossible()
         } label: {
           Image(systemName: "arrow.up.circle.fill")
             .font(.system(size: isCompact ? 24 : 26))
-            #if os(iOS)
-              .frame(width: 44, height: 44)
-              .contentShape(Rectangle())
-            #endif
+            .frame(width: ComposerLayout.buttonSide, height: ComposerLayout.buttonSide)
+            .contentShape(Rectangle())
             .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.35))
         }
         .buttonStyle(.plain)
@@ -102,8 +138,8 @@ struct ChatComposerView: View {
         .accessibilityLabel("发送")
         .help("发送 (Return)")
       }
-      .padding(.horizontal, isCompact ? 10 : 12)
-      .padding(.vertical, isCompact ? 6 : 8)
+      .padding(.horizontal, 8)
+      .padding(.vertical, ComposerLayout.inset)
       .background(
         .ultraThinMaterial,
         in: RoundedRectangle(cornerRadius: isCompact ? 18 : 22, style: .continuous)
@@ -115,6 +151,7 @@ struct ChatComposerView: View {
             lineWidth: 1)
       }
     }
+    .onChange(of: environment.orchestrator.imageImport.started) { _, _ in rejectedPath = false }
     .onChange(of: environment.composerFocusRequestID) { _, _ in
       isInputFocused = true
     }
@@ -136,6 +173,7 @@ struct ChatComposerView: View {
     if speechService.isRecording {
       speechService.stopRecording()
     }
+    rejectedPath = false
     HapticsManager.lightTap()
     onSend()
   }

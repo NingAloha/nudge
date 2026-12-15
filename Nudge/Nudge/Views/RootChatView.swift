@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 /// Nudge 主界面：顶部「今日双向时间镜」+ 1 对 1 原生对话流 + 底部单输入框
@@ -14,11 +15,18 @@ struct RootChatView: View {
   @Query(sort: \ChatMessage.createdAt) private var messages: [ChatMessage]
   @Query(sort: \NudgeItem.createdAt) private var items: [NudgeItem]
 
+  private var imageImport: ImageScheduleImport { orchestrator.imageImport }
+  @State private var targetingImage = false
   @State private var composerText: String = ""
   @State private var isMirrorExpanded: Bool = false
 
   private var orchestrator: NudgeOrchestrator {
     environment.orchestrator
+  }
+
+  private var canImportImage: Bool {
+    !orchestrator.isProcessing && !environment.speechInputService.isRecording
+      && !imageImport.reading && !imageImport.showingPreview
   }
 
   private var settings: SettingsStore {
@@ -41,7 +49,8 @@ struct RootChatView: View {
           TodayMirrorHeaderView(
             items: items,
             isExpanded: $isMirrorExpanded,
-            onClear: { orchestrator.toggleTrash($0) }
+            onClear: { orchestrator.toggleTrash($0) },
+            onCorrect: { orchestrator.correctFootprint($0, source: .chat) }
           ) { item in
             orchestrator.toggleCompletion(for: item)
           }
@@ -67,6 +76,7 @@ struct RootChatView: View {
           messages: messages,
           itemsByID: itemsByID,
           isProcessing: orchestrator.isProcessing,
+          imageImport: imageImport,
           onSelectSuggestion: { suggestion in
             composerText = suggestion
             environment.requestComposerFocus()
@@ -87,6 +97,25 @@ struct RootChatView: View {
         .padding(.horizontal, 14)
         .padding(.top, 6)
         .padding(.bottom, 12)
+      }
+      .environment(imageImport)
+      .contentShape(Rectangle())
+      .onDrop(of: [.image, .fileURL], isTargeted: $targetingImage) { providers in
+        guard canImportImage else { return false }
+        return imageImport.receive(providers)
+      }
+      .overlay {
+        if targetingImage && canImportImage {
+          RoundedRectangle(cornerRadius: 18)
+            .fill(Color.accentColor.opacity(0.07))
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
+            .padding(8)
+            .overlay {
+              Label("松开以识别图片中的日程", systemImage: "photo")
+                .padding().background(.regularMaterial, in: Capsule())
+            }
+            .allowsHitTesting(false)
+        }
       }
       .navigationTitle("Nudge")
       #if os(iOS)
