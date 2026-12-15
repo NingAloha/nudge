@@ -8,6 +8,9 @@
 | --- | --- | --- |
 | 启动、主数据库、到期清理 | [NudgeApp](../Nudge/Nudge/App/NudgeApp.swift)、[AppEnvironment](../Nudge/Nudge/App/AppEnvironment.swift) | 保留旧库、启动失败、前后台切换 |
 | 跨设备同步、签名和远端删除 | [CloudSync](../Nudge/Nudge/Services/CloudSync.swift)、[AppEnvironment](../Nudge/Nudge/App/AppEnvironment.swift) | [iCloud 配置与双机验收](iCloud.md) |
+| 先记录后排期、日期补充 | [SimpleCapture](../Nudge/Nudge/Services/SimpleCapture.swift)、[DeadlineDraft](../Nudge/Nudge/Services/DeadlineDraft.swift) | 单一上下文、过期草稿、秒级截止和实际提前量 |
+| 图片识别与导入 | [ScheduleImage](../Nudge/Nudge/Services/ScheduleImage.swift)、[ImageScheduleDraft](../Nudge/Nudge/Services/ImageScheduleDraft.swift)、[预览页](../Nudge/Nudge/Views/Chat/ImageScheduleButton.swift) | [图片回归](../Nudge/Tests/ImageScheduleChecks.swift) |
+| 完成记录、待办查询和顶部面板 | [ScheduleOverview](../Nudge/Nudge/Models/ScheduleOverview.swift)、[ScheduleQuery](../Nudge/Nudge/Services/ScheduleQuery.swift)、[面板](../Nudge/Nudge/Views/Mirror/TodayMirrorHeaderView.swift) | 今日、历史、跨日和同名记录见 AgentChecks |
 | 普通提醒与改口 | [SimpleReminder](../Nudge/Nudge/Services/SimpleReminder.swift)、[OfflineReplyResolver](../Nudge/Nudge/Services/OfflineReplyResolver.swift) | [ReminderChecks](../Nudge/Tests/ReminderChecks.swift) 中的边界和反例 |
 | 模型误解、追问、确认失效 | [NudgeOrchestrator](../Nudge/Nudge/Services/NudgeOrchestrator.swift)、[TurnReview](../Nudge/Nudge/Services/TurnReview.swift) | [AgentChecks](../Nudge/Tests/AgentChecks.swift) 中的错误响应和并发场景 |
 | 新增工具、参数或时间表达 | [Prompts](../Nudge/Nudge/Prompts)、[AIContracts](../Nudge/Nudge/Models/AIContracts.swift)、[NudgeKernel](../Nudge/Nudge/Services/NudgeKernel.swift) | 工具调用和 JSON 降级两条路径 |
@@ -25,6 +28,18 @@
 5. 回收站和清空对话走独立本地流程。全量清空还会重置草稿和小组件快照。可选的钥匙串删除发生在记录清空后，失败时应提示用户配置仍然保留。
 
 新增一条语言规则时，至少准备一条应执行的指令和一条必须追问的反例。例如「明早九点提醒我交报告」应只写入一次，「明早九点或十点提醒我交报告」要检查没有新记录、没有新通知且出现追问。时间测试尽量注入固定的 now、日历和时区。
+
+图片默认使用配置的 Chat Completions 接口，发送重编码 JPEG 和提取要求，不附聊天上下文或工具。DeepSeek 官方的旧聊天预设和 V4 Pro 仅在读图时切换到 `deepseek-flash`。开启「图片仅在本机识别」或未配置时不发送图片。模型失败或无有效候选时使用 Vision，并提示回退。模型输出与 OCR 共用本地解析。
+
+完成记录以本地日历和实际完成时间归档。当天与历史互斥，历史按日倒序。面板保留各条记录，聊天按同日同名合并次数，历史查询仅展示最近 7 个有记录的日期。完整查询在调用模型前由本地处理，不提交日程变更。
+
+逾期由 NudgeItem.isOverdue(at:) 根据活跃状态和目标时间计算，不新增数据库状态。提前提醒和推迟提醒不改变目标时间。面板和查询保留全部待办，不因逾期自动清除或重复发通知。
+
+[OverdueDraft](../Nudge/Nudge/Services/OverdueDraft.swift) 处理明确要求补记的逾期事项。草稿限同一入口五分钟，按本地日历固定相对日期。只保存过去的目标时间，不调度通知。更正仅绑定最近一条新建的完成足迹或用户在列表中选择的记录，保存前复核 ID、版本、名称和状态。保留原 ID 和聊天快照。已有同名待办时停止补录。
+
+SimpleReminder 支持「提醒我一分钟后喝水」和「一分钟后提醒我喝水」两种语序。省略提醒动词时仅匹配常见日常动作，避免把叙述、改期或多项安排当成单条新提醒。到点提醒的目标时间和提醒时间相同。
+
+主对话用 ImageScheduleImport 临时展示最近一张图和读取进度。清空对话、云端重置和导入成功都会取消任务并释放缩略图和原文。只有主动核对或多选时才打开编辑页。图片导入只将用户确认的标题和时间转换为新增提案。禁止把 OCR 原文当成聊天指令执行。新增项在预览后仍经 TurnReview 校验，并由 ScheduleCommit 整批保存。截止提醒的提前量取目标时间与实际调度时间之差，不在 UI 中写死 20 分钟。
 
 ## 编码与注释
 

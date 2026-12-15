@@ -20,6 +20,10 @@ bash Nudge/Tests/run.sh
 
 运行 `NUDGE_ICLOUD=YES bash Nudge/Tests/run.sh` 可覆盖支持 CloudKit 的开关分支，仍使用隔离数据库，不连接 iCloud。详见[双机验收](../../Docs/iCloud.md)。
 
+## 图片识别回归
+
+默认离线测试覆盖图片文字解析、勾选、重复导入与无效数据。运行 `NUDGE_TEST_OCR=1 bash Nudge/Tests/run.sh` 可额外使用 AppKit 在内存生成两条虚构日程的截图，调用本机 Vision 识别并校验两条时间。还会通过 StubAPI 检查 JPEG 请求、模型选择、单条确认、多条保护、取消和截断回退。模型请求均在进程内拦截。无需真实相册和 API 密钥。
+
 ## 在线
 
 Debug 版「设置 → 开发者 → Agent 回归测试 → 运行 API 测试」使用当前配置。命令行也可以指定 OpenAI 兼容接口，运行时会提示隐藏输入密钥。
